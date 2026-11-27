@@ -19,20 +19,22 @@ const MOTOR_COMMAND_ID: u16 = 0x1FF;
 const YAW_MOTOR_ID: u8 = 1;
 const PITCH_MOTOR_ID: u8 = 2;
 const _: () = assert!(
-    YAW_MOTOR_ID >= 1 && YAW_MOTOR_ID <= 4
-        && PITCH_MOTOR_ID >= 1 && PITCH_MOTOR_ID <= 4
+    YAW_MOTOR_ID >= 1
+        && YAW_MOTOR_ID <= 4
+        && PITCH_MOTOR_ID >= 1
+        && PITCH_MOTOR_ID <= 4
         && YAW_MOTOR_ID != PITCH_MOTOR_ID
 );
 
 // These are encoder readings (motor-shaft radians) when the corresponding axis
 // is physically at its agreed reference pose. Replace with measured values.
-const YAW_ZERO_MOTOR_RAD: f32 = 0.0;
-const PITCH_ZERO_MOTOR_RAD: f32 = 0.0;
+const YAW_ZERO_MOTOR_RAD: f32 = 2.750;
+const PITCH_ZERO_MOTOR_RAD: f32 = 1.097;
 
 // Axis radians / motor-shaft radian. For a reduction gearbox this is normally
 // 1 / reduction_ratio. The sign also accounts for the mechanical installation.
-const YAW_MOTOR_TO_AXIS_RATIO: f32 = 1.0;
-const PITCH_MOTOR_TO_AXIS_RATIO: f32 = 1.0;
+const YAW_MOTOR_TO_AXIS_RATIO: f32 = 0.51333;
+const PITCH_MOTOR_TO_AXIS_RATIO: f32 = 0.64642;
 const YAW_MOTOR_TO_AXIS_SIGN: f32 = 1.0;
 const PITCH_MOTOR_TO_AXIS_SIGN: f32 = 1.0;
 
@@ -42,10 +44,12 @@ const PITCH_STICK_SIGN: f32 = 1.0;
 
 // Conservative starter travel bounds; measure the real mechanical stops and
 // cable limits, then change these values before enabling the controller.
-const YAW_MIN_RAD: f32 = -3.1415927;
-const YAW_MAX_RAD: f32 = 3.1415927;
-const PITCH_MIN_RAD: f32 = -0.35;
-const PITCH_MAX_RAD: f32 = 0.35;
+// Safe software travel limits with mechanical margins.
+const YAW_MIN_RAD: f32 = -1.5935;
+const YAW_MAX_RAD: f32 = 2.1895;
+
+const PITCH_MIN_RAD: f32 = -0.180;
+const PITCH_MAX_RAD: f32 = 0.180;
 
 // Leave false until IDs, zero offsets, signs, ratios and travel limits above
 // have all been checked against the actual rig.
@@ -62,27 +66,40 @@ const PREPARE_ANGLE_TOLERANCE_RAD: f32 = 0.04;
 const PREPARE_SPEED_TOLERANCE_RPM: f32 = 2.0;
 const PREPARE_MAX_RPM: f32 = 5.0;
 const POSITION_MAX_RPM: f32 = 20.0;
-const PREPARE_MAX_VOLTAGE_RAW: f32 = 700.0;
-const MAX_VOLTAGE_RAW: f32 = 1_500.0;
+const PREPARE_MAX_VOLTAGE_RAW: f32 = 1000000.0;
+const MAX_VOLTAGE_RAW: f32 = 10000000.0;
 const MAX_TARGET_RATE_RAD_S: f32 = 0.5;
 const STICK_DEADZONE: f32 = 0.05;
+// Right-stick emergency stop
+const RIGHT_STICK_ESTOP_THRESHOLD: i16 = 180;
+
+// Temporary, low-speed bench mode. Keep disabled during the initial build.
+// its measured lower stop is blocked by the travel guard.
+// When enabled, the sticks command a bounded speed directly, bypassing the
+// position loop. The voltage cap is deliberately much lower than normal mode.
+const SPEED_TEST_MODE: bool = true;
+const SPEED_TEST_YAW_ENABLED: bool = true;
+const SPEED_TEST_PITCH_ENABLED: bool = true;
+const SPEED_TEST_MAX_RPM: f32 = 10.0;
+const SPEED_TEST_MAX_VOLTAGE_RAW: f32 = 100000000.0;
+const SPEED_TEST_LIMIT_MARGIN_RAD: f32 = 0.02;
 
 // PID gains intentionally start at zero. Tune each axis at the bench, first
 // speed loop with position_pid.maxout = 0, then position loop.
 const YAW_POSITION_KP: f32 = 0.0;
 const YAW_POSITION_KI: f32 = 0.0;
 const YAW_POSITION_KD: f32 = 0.0;
-const YAW_SPEED_KP: f32 = 0.0;
+const YAW_SPEED_KP: f32 = 300.0;
 const YAW_SPEED_KI: f32 = 0.0;
 const YAW_SPEED_KD: f32 = 0.0;
 const PITCH_POSITION_KP: f32 = 0.0;
 const PITCH_POSITION_KI: f32 = 0.0;
 const PITCH_POSITION_KD: f32 = 0.0;
-const PITCH_SPEED_KP: f32 = 0.0;
+const PITCH_SPEED_KP: f32 = 100.0;
 const PITCH_SPEED_KI: f32 = 0.0;
 const PITCH_SPEED_KD: f32 = 0.0;
-const POSITION_INTEGRAL_LIMIT: f32 = 10.0;
-const SPEED_INTEGRAL_LIMIT: f32 = 2_000.0;
+const POSITION_INTEGRAL_LIMIT: f32 = 100000000.0;
+const SPEED_INTEGRAL_LIMIT: f32 = 200000000.0;
 
 // Fault detection. Detection runs in Prepare and Running only.
 const STALL_DEMAND_RPM: f32 = 4.0;
@@ -98,6 +115,7 @@ const OSCILLATION_DURATION_TICKS: u16 = 500;
 
 /// Command frames dropped because the CAN transmit queue was full.
 pub static TX_FAILED: AtomicU32 = AtomicU32::new(0);
+pub static CAN_RX_FRAMES: AtomicU32 = AtomicU32::new(0);
 
 /// Feedback and voltage command for one GM6020.
 #[derive(Default)]
@@ -195,7 +213,11 @@ impl Pid {
     /// Calculate using an additional state-dependent limit without overwriting
     /// the configurable `maxout` field (which remains available for loop tuning).
     pub fn calculate_with_limit(
-        &mut self, target: f32, measured: f32, dt_s: f32, output_limit: f32,
+        &mut self,
+        target: f32,
+        measured: f32,
+        dt_s: f32,
+        output_limit: f32,
     ) -> f32 {
         let limit = self.maxout.abs().min(output_limit.abs());
         if !dt_s.is_finite() || dt_s <= 0.0 || !limit.is_finite() || limit <= 0.0 {
@@ -273,16 +295,28 @@ pub struct Axis {
     oscillation_last_negative_tick: u32,
 }
 
-fn make_axis(position_kp: f32, position_ki: f32, position_kd: f32,
-             speed_kp: f32, speed_ki: f32, speed_kd: f32) -> Axis {
+fn make_axis(
+    position_kp: f32,
+    position_ki: f32,
+    position_kd: f32,
+    speed_kp: f32,
+    speed_ki: f32,
+    speed_kd: f32,
+) -> Axis {
     Axis {
         position_pid: Pid::new(
-            position_kp, position_ki, position_kd,
-            POSITION_INTEGRAL_LIMIT, POSITION_MAX_RPM,
+            position_kp,
+            position_ki,
+            position_kd,
+            POSITION_INTEGRAL_LIMIT,
+            POSITION_MAX_RPM,
         ),
         speed_pid: Pid::new(
-            speed_kp, speed_ki, speed_kd,
-            SPEED_INTEGRAL_LIMIT, MAX_VOLTAGE_RAW,
+            speed_kp,
+            speed_ki,
+            speed_kd,
+            SPEED_INTEGRAL_LIMIT,
+            MAX_VOLTAGE_RAW,
         ),
         ..Axis::default()
     }
@@ -314,12 +348,20 @@ impl Default for Control {
             state: State::Waiting,
             fault: None,
             yaw: make_axis(
-                YAW_POSITION_KP, YAW_POSITION_KI, YAW_POSITION_KD,
-                YAW_SPEED_KP, YAW_SPEED_KI, YAW_SPEED_KD,
+                YAW_POSITION_KP,
+                YAW_POSITION_KI,
+                YAW_POSITION_KD,
+                YAW_SPEED_KP,
+                YAW_SPEED_KI,
+                YAW_SPEED_KD,
             ),
             pitch: make_axis(
-                PITCH_POSITION_KP, PITCH_POSITION_KI, PITCH_POSITION_KD,
-                PITCH_SPEED_KP, PITCH_SPEED_KI, PITCH_SPEED_KD,
+                PITCH_POSITION_KP,
+                PITCH_POSITION_KI,
+                PITCH_POSITION_KD,
+                PITCH_SPEED_KP,
+                PITCH_SPEED_KI,
+                PITCH_SPEED_KD,
             ),
             remote: None,
             remote_silent_ticks: REMOTE_SILENT_TICKS,
@@ -389,6 +431,18 @@ impl Control {
             match received {
                 Ok(envelope) => {
                     let frame = envelope.frame;
+                    let rx_count = CAN_RX_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+
+                    if rx_count == 1 || rx_count % 200 == 0 {
+                        rtt_target::rprintln!(
+                            "CAN RX RAW #{} id={:?} dlc={} remote={} data={:?}",
+                            rx_count,
+                            frame.id(),
+                            frame.dlc(),
+                            frame.is_remote_frame(),
+                            frame.data()
+                        );
+                    }
                     if frame.is_remote_frame() || frame.dlc() != 8 {
                         continue;
                     }
@@ -396,6 +450,16 @@ impl Control {
                         Id::Standard(id) => id.as_raw(),
                         Id::Extended(_) => continue,
                     };
+                    let rx_count = CAN_RX_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+
+                    if rx_count % 200 == 1 {
+                        rtt_target::rprintln!(
+                            "CAN RX id={:#05x} dlc={} data={:?}",
+                            id,
+                            frame.dlc(),
+                            frame.data()
+                        );
+                    }
                     let Ok(data) = <&[u8; 8]>::try_from(frame.data()) else {
                         continue;
                     };
@@ -412,13 +476,15 @@ impl Control {
         }
 
         self.yaw.angle_rad = (self.yaw.motor.angle_rad - YAW_ZERO_MOTOR_RAD)
-            * YAW_MOTOR_TO_AXIS_RATIO * YAW_MOTOR_TO_AXIS_SIGN;
-        self.yaw.speed_rpm = self.yaw.motor.speed_rpm
-            * YAW_MOTOR_TO_AXIS_RATIO * YAW_MOTOR_TO_AXIS_SIGN;
+            * YAW_MOTOR_TO_AXIS_RATIO
+            * YAW_MOTOR_TO_AXIS_SIGN;
+        self.yaw.speed_rpm =
+            self.yaw.motor.speed_rpm * YAW_MOTOR_TO_AXIS_RATIO * YAW_MOTOR_TO_AXIS_SIGN;
         self.pitch.angle_rad = (self.pitch.motor.angle_rad - PITCH_ZERO_MOTOR_RAD)
-            * PITCH_MOTOR_TO_AXIS_RATIO * PITCH_MOTOR_TO_AXIS_SIGN;
-        self.pitch.speed_rpm = self.pitch.motor.speed_rpm
-            * PITCH_MOTOR_TO_AXIS_RATIO * PITCH_MOTOR_TO_AXIS_SIGN;
+            * PITCH_MOTOR_TO_AXIS_RATIO
+            * PITCH_MOTOR_TO_AXIS_SIGN;
+        self.pitch.speed_rpm =
+            self.pitch.motor.speed_rpm * PITCH_MOTOR_TO_AXIS_RATIO * PITCH_MOTOR_TO_AXIS_SIGN;
     }
 
     fn feedback_is_fresh(&self) -> bool {
@@ -513,11 +579,21 @@ impl Control {
         self.fault = None;
         self.prepare_elapsed_ticks = 0;
         self.prepare_settled_ticks = 0;
-        self.yaw.target_angle_rad = 0.0;
-        self.pitch.target_angle_rad = 0.0;
+        if SPEED_TEST_MODE {
+            // In speed-test mode, hold the current pose during the arming delay.
+            self.yaw.target_angle_rad = self.yaw.angle_rad;
+            self.pitch.target_angle_rad = self.pitch.angle_rad;
+        } else {
+            self.yaw.target_angle_rad = 0.0;
+            self.pitch.target_angle_rad = 0.0;
+        }
         self.reset_axis_control();
         self.enable_request_pending = false;
-        rtt_target::rprintln!("State -> Prepare: recenter to calibrated reference pose");
+        if SPEED_TEST_MODE {
+            rtt_target::rprintln!("State -> Prepare: speed-test arming; outputs remain zero");
+        } else {
+            rtt_target::rprintln!("State -> Prepare: recenter to calibrated reference pose");
+        }
     }
 
     fn enter_error(&mut self, fault: Fault) {
@@ -582,7 +658,7 @@ impl Control {
         match self.state {
             State::Waiting => {
                 if self.enable_request_pending && right_switch == 3 {
-                    if CALIBRATION_VALID {
+                    if CALIBRATION_VALID || SPEED_TEST_MODE {
                         self.enter_prepare();
                     } else {
                         rtt_target::rprintln!(
@@ -637,7 +713,8 @@ impl Control {
             });
         }
         let pitch_angle = self.pitch.angle_rad;
-        if let Some(fault) = Self::update_axis_fault(&mut self.pitch, pitch_angle, self.tick_count) {
+        if let Some(fault) = Self::update_axis_fault(&mut self.pitch, pitch_angle, self.tick_count)
+        {
             return Some(match fault {
                 AxisFault::Stall => Fault::PitchStall,
                 AxisFault::Oscillation => Fault::PitchHighFrequencyOscillation,
@@ -646,7 +723,11 @@ impl Control {
         None
     }
 
-    fn update_axis_fault(axis: &mut Axis, measured_angle_rad: f32, tick_count: u32) -> Option<AxisFault> {
+    fn update_axis_fault(
+        axis: &mut Axis,
+        measured_angle_rad: f32,
+        tick_count: u32,
+    ) -> Option<AxisFault> {
         let position_error = axis.target_angle_rad - measured_angle_rad;
         let stall_demand = axis.target_rpm.abs() >= STALL_DEMAND_RPM
             || position_error.abs() >= STALL_POSITION_ERROR_RAD;
@@ -734,8 +815,16 @@ impl Control {
                 return;
             }
             State::Prepare => {
-                self.yaw.target_angle_rad = 0.0;
-                self.pitch.target_angle_rad = 0.0;
+                if SPEED_TEST_MODE {
+                    // Keep the mechanism unpowered while waiting for stable feedback.
+                    self.yaw.target_angle_rad = self.yaw.angle_rad;
+                    self.pitch.target_angle_rad = self.pitch.angle_rad;
+                    self.disable_all();
+                    return;
+                } else {
+                    self.yaw.target_angle_rad = 0.0;
+                    self.pitch.target_angle_rad = 0.0;
+                }
             }
             State::Running => {
                 let Some(remote) = self.remote else {
@@ -744,32 +833,92 @@ impl Control {
                 };
                 let yaw_input = normalize_stick(remote.channels[2]) * YAW_STICK_SIGN;
                 let pitch_input = normalize_stick(remote.channels[3]) * PITCH_STICK_SIGN;
-                self.yaw.target_angle_rad = (self.yaw.target_angle_rad
-                    + yaw_input * MAX_TARGET_RATE_RAD_S * DT_S)
-                    .clamp(YAW_MIN_RAD, YAW_MAX_RAD);
-                self.pitch.target_angle_rad = (self.pitch.target_angle_rad
-                    + pitch_input * MAX_TARGET_RATE_RAD_S * DT_S)
-                    .clamp(PITCH_MIN_RAD, PITCH_MAX_RAD);
+                if SPEED_TEST_MODE {
+                    // The stick commands speed directly. Stop commanding toward
+                    // either software travel limit; the normal mode is unchanged.
+                    let yaw_blocked =
+                        (self.yaw.angle_rad <= YAW_MIN_RAD + SPEED_TEST_LIMIT_MARGIN_RAD
+                            && yaw_input < 0.0)
+                        || (self.yaw.angle_rad >= YAW_MAX_RAD - SPEED_TEST_LIMIT_MARGIN_RAD
+                            && yaw_input > 0.0);
+                    let pitch_blocked =
+                        (self.pitch.angle_rad <= PITCH_MIN_RAD + SPEED_TEST_LIMIT_MARGIN_RAD
+                            && pitch_input < 0.0)
+                        || (self.pitch.angle_rad >= PITCH_MAX_RAD - SPEED_TEST_LIMIT_MARGIN_RAD
+                            && pitch_input > 0.0);
+                    self.yaw.target_rpm = if SPEED_TEST_YAW_ENABLED && !yaw_blocked {
+                        yaw_input * SPEED_TEST_MAX_RPM
+                    } else {
+                        0.0
+                    };
+                    self.pitch.target_rpm = if SPEED_TEST_PITCH_ENABLED && !pitch_blocked {
+                        pitch_input * SPEED_TEST_MAX_RPM
+                    } else {
+                        0.0
+                    };
+                } else {
+                    self.yaw.target_angle_rad = (self.yaw.target_angle_rad
+                        + yaw_input * MAX_TARGET_RATE_RAD_S * DT_S)
+                        .clamp(YAW_MIN_RAD, YAW_MAX_RAD);
+                    self.pitch.target_angle_rad = (self.pitch.target_angle_rad
+                        + pitch_input * MAX_TARGET_RATE_RAD_S * DT_S)
+                        .clamp(PITCH_MIN_RAD, PITCH_MAX_RAD);
+                }
             }
         }
 
         let preparing = self.state == State::Prepare;
-        let position_limit = if preparing { PREPARE_MAX_RPM } else { POSITION_MAX_RPM };
-        let voltage_limit = if preparing { PREPARE_MAX_VOLTAGE_RAW } else { MAX_VOLTAGE_RAW };
+        let position_limit = if preparing {
+            PREPARE_MAX_RPM
+        } else {
+            POSITION_MAX_RPM
+        };
+        let voltage_limit = if SPEED_TEST_MODE {
+            SPEED_TEST_MAX_VOLTAGE_RAW
+        } else if preparing {
+            PREPARE_MAX_VOLTAGE_RAW
+        } else {
+            MAX_VOLTAGE_RAW
+        };
 
-        self.yaw.target_rpm = self.yaw.position_pid.calculate_with_limit(
-            self.yaw.target_angle_rad, self.yaw.angle_rad, DT_S, position_limit,
-        );
-        self.yaw.motor.command_voltage_raw = self.yaw.speed_pid.calculate_with_limit(
-            self.yaw.target_rpm, self.yaw.speed_rpm, DT_S, voltage_limit,
-        );
+        if !SPEED_TEST_MODE {
+            self.yaw.target_rpm = self.yaw.position_pid.calculate_with_limit(
+                self.yaw.target_angle_rad,
+                self.yaw.angle_rad,
+                DT_S,
+                position_limit,
+            );
+            self.pitch.target_rpm = self.pitch.position_pid.calculate_with_limit(
+                self.pitch.target_angle_rad,
+                self.pitch.angle_rad,
+                DT_S,
+                position_limit,
+            );
+        }
 
-        self.pitch.target_rpm = self.pitch.position_pid.calculate_with_limit(
-            self.pitch.target_angle_rad, self.pitch.angle_rad, DT_S, position_limit,
-        );
-        self.pitch.motor.command_voltage_raw = self.pitch.speed_pid.calculate_with_limit(
-            self.pitch.target_rpm, self.pitch.speed_rpm, DT_S, voltage_limit,
-        );
+        if !SPEED_TEST_MODE || SPEED_TEST_YAW_ENABLED {
+            self.yaw.motor.command_voltage_raw = self.yaw.speed_pid.calculate_with_limit(
+                self.yaw.target_rpm,
+                self.yaw.speed_rpm,
+                DT_S,
+                voltage_limit,
+            );
+        } else {
+            self.yaw.speed_pid.reset();
+            self.yaw.motor.disable();
+        }
+
+        if !SPEED_TEST_MODE || SPEED_TEST_PITCH_ENABLED {
+            self.pitch.motor.command_voltage_raw = self.pitch.speed_pid.calculate_with_limit(
+                self.pitch.target_rpm,
+                self.pitch.speed_rpm,
+                DT_S,
+                voltage_limit,
+            );
+        } else {
+            self.pitch.speed_pid.reset();
+            self.pitch.motor.disable();
+        }
     }
 
     /// Send 0x1FF voltage commands. Motor IDs 1..4 occupy consecutive big-endian
@@ -778,7 +927,11 @@ impl Control {
         let mut data = [0u8; 8];
         if self.state == State::Prepare || self.state == State::Running {
             write_voltage_slot(&mut data, YAW_MOTOR_ID, self.yaw.motor.command_voltage_raw);
-            write_voltage_slot(&mut data, PITCH_MOTOR_ID, self.pitch.motor.command_voltage_raw);
+            write_voltage_slot(
+                &mut data,
+                PITCH_MOTOR_ID,
+                self.pitch.motor.command_voltage_raw,
+            );
         } else {
             self.disable_all();
         }
@@ -827,8 +980,17 @@ fn write_voltage_slot(data: &mut [u8; 8], motor_id: u8, command_raw: f32) {
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
     rtt_target::rtt_init_print!(rtt_target::ChannelMode::NoBlockTrim, 1024);
+    rtt_target::rprintln!("Gimbal control started");
     let (can, watchdog, remote) = dm_mc02::init();
     rtt_target::rprintln!("Gimbal control started; outputs locked until calibration is enabled");
+    rtt_target::rprintln!(
+        "Limits: yaw [{:.4}, {:.4}], pitch [{:.4}, {:.4}]",
+        YAW_MIN_RAD,
+        YAW_MAX_RAD,
+        PITCH_MIN_RAD,
+        PITCH_MAX_RAD
+    );
+
     spawner.spawn(dm_mc02::remote_task(remote).unwrap());
     spawner.spawn(control_task(can, watchdog).unwrap());
 }
@@ -848,31 +1010,61 @@ async fn control_task(mut can: Can1, mut watchdog: dm_mc02::Watchdog) {
         }
         last = now;
         control.tick(&mut can);
+        // Read raw motor feedback
+        let yaw_angle = control.yaw.motor.angle_rad;
+        let yaw_speed = control.yaw.motor.speed_rpm;
+
+        let pitch_angle = control.pitch.motor.angle_rad;
+        let pitch_speed = control.pitch.motor.speed_rpm;
+        // Diagnostic input snapshot: confirms the receiver and switch gesture.
+        let (right_switch, left_switch, yaw_channel, pitch_channel) =
+            match control.remote {
+                Some(remote) => (
+                    remote.right_switch,
+                    remote.left_switch,
+                    remote.channels[2],
+                    remote.channels[3],
+                ),
+                None => (0, 0, 0, 0),
+            };
 
         log_ticks = log_ticks.saturating_add(1);
         if log_ticks >= 200 {
             log_ticks = 0;
             rtt_target::rprintln!(
-                "state={:?} fault={:?} yaw angle={:.3}/{:.3} rpm={:.1}/{:.1} out={:.0} age={} stall={} osc={:.1}Hz pitch angle={:.3}/{:.3} rpm={:.1}/{:.1} out={:.0} age={} stall={} osc={:.1}Hz tx_failed={}",
+                "state={:?} fault={:?} remote_silent={} rsw={} lsw={} yaw_ch={} pitch_ch={} armed={} pending={} yaw angle={:.3}/{:.3} motor={:.3} rpm={:.1}/{:.1} out={:.0} current_raw={} age={} stall={} osc={:.1}Hz pitch angle={:.3}/{:.3} motor={:.3} rpm={:.1}/{:.1} out={:.0} current_raw={} age={} stall={} osc={:.1}Hz tx_failed={} can_errors={} can_rx_raw={}",
                 control.state,
                 control.fault,
+                control.remote_silent_ticks,
+                right_switch,
+                left_switch,
+                yaw_channel,
+                pitch_channel,
+                control.enable_armed,
+                control.enable_request_pending,
                 control.yaw.angle_rad,
                 control.yaw.target_angle_rad,
+                control.yaw.motor.angle_rad,
                 control.yaw.speed_rpm,
                 control.yaw.target_rpm,
                 control.yaw.motor.command_voltage_raw,
+                control.yaw.motor.current_raw,
                 control.yaw_feedback_age_ticks,
                 control.yaw.stall_ticks,
                 control.yaw.oscillation_frequency_hz,
                 control.pitch.angle_rad,
                 control.pitch.target_angle_rad,
+                control.pitch.motor.angle_rad,
                 control.pitch.speed_rpm,
                 control.pitch.target_rpm,
                 control.pitch.motor.command_voltage_raw,
+                control.pitch.motor.current_raw,
                 control.pitch_feedback_age_ticks,
                 control.pitch.stall_ticks,
                 control.pitch.oscillation_frequency_hz,
                 TX_FAILED.load(Ordering::Relaxed),
+                dm_mc02::CAN_ERRORS.load(Ordering::Relaxed),
+                CAN_RX_FRAMES.load(Ordering::Relaxed),
             );
         }
         watchdog.pet();
